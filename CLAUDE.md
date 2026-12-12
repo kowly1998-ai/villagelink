@@ -10,7 +10,7 @@ transparentes, projets, annonces, réunions et discussion.
   Claude écrit, vérifie et met en ligne le code.
 - Répondre en français simple, sans jargon. À la fin de chaque changement, dire précisément
   quoi tester sur le téléphone.
-- Version actuelle : **2.4.6 (24/11/2026 ; migrations v2_4_3, v2_4_4 et v2_4_6 appliquées sur la vraie base avant la fusion ; sauvegarde avant migration : schéma `sauvegarde_20261124` (tables members et member_exemptions))** (design v2, suspension d'association, photo de couverture, nouvelle icône, export CSV, rapport annuel, feuille de présence, verrou par code).
+- Version actuelle : **2.5.2 (12/12/2026, migrations v2_8_0 et v2_8_1 appliquées avant la fusion, copie dans `sauvegarde_20261212` : alerte quand les numéros de paiement changent vraiment : `changed_at`/`changed_by`/`changed_what` dans `pay_numbers`, carte pour tout le bureau, bandeau 7 jours pour les membres et sur l'écran Payer ; venue de la 2.8.0 du site de test)** ; avant : 2.4.6 (24/11/2026 ; migrations v2_4_3, v2_4_4 et v2_4_6 appliquées sur la vraie base avant la fusion ; sauvegarde avant migration : schéma `sauvegarde_20261124` (tables members et member_exemptions)) (design v2, suspension d'association, photo de couverture, nouvelle icône, export CSV, rapport annuel, feuille de présence, verrou par code).
 
 ## Stack
 
