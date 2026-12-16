@@ -4763,3 +4763,89 @@ revoke execute on function public.set_pay_numbers(uuid, text, text, text, text) 
 revoke execute on function public.set_pay_numbers(uuid, text, text, text, text, text) from public, anon;
 grant execute on function public.set_pay_numbers(uuid, text, text, text, text) to authenticated;
 grant execute on function public.set_pay_numbers(uuid, text, text, text, text, text) to authenticated;
+
+-- ===== v2.5.3 (16/12/2026) : offre fondatrice -50 % la 1re année, 3 formules, 10 places, jusqu'au 30/04/2027 =====
+-- v2.5.3 (vraie app, = v2.9.1 du test) : offre fondatrice corrigée (décision d'Alpha du 16/12/2026).
+-- Avant (v2.4.1) : Pro à 50 000 FCFA / an chaque année (« prix bloqué à vie »), 20 places.
+-- Maintenant : -50 % sur la 1re année payée à l'année, pour les 3 formules (Starter 15 000, Pro 37 500,
+-- Premium 75 000 FCFA), puis le prix normal. 10 places. Plus d'association rendue fondatrice après le 30/04/2027.
+-- La 1re année seulement : founder_used passe à vrai quand le propriétaire active un paiement remisé (owner_activate, inchangée).
+
+create or replace function public.plan_price(p_plan text, p_months int, p_founder boolean default false) returns bigint
+language plpgsql immutable set search_path = public as $$
+declare base bigint;
+begin
+  base := case p_plan when 'petite' then 3000 when 'moyenne' then 7500 when 'grande' then 15000 end;
+  if base is null then raise exception 'Formule invalide.'; end if;
+  if p_months = 1 then return base;
+  elsif p_months = 12 then
+    if p_founder then return base * 5; end if;  -- offre fondatrice : moitié prix de l'année (1re année seulement, voir sub_quote)
+    return base * 10;                           -- 10 mois payés, 2 mois offerts
+  else raise exception 'Durée invalide.'; end if;
+end $$;
+
+-- Devis : la remise fondatrice s'applique une seule fois, à la 1re année payée à l'année, toutes formules
+create or replace function public.sub_quote(p_assoc uuid, p_months int) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare a associations; n int; t text; disc boolean;
+begin
+  if not (has_role(p_assoc, array['president','vice_president','tresorier']) or am_owner()) then
+    raise exception 'Seuls le président, le vice-président et le trésorier gèrent l’abonnement.';
+  end if;
+  if p_months not in (1, 12) then raise exception 'Durée invalide.'; end if;
+  select * into a from associations where id = p_assoc;
+  select count(*) into n from members m where m.association_id = p_assoc and m.active and not m.pending;
+  t := tier_for(n);
+  disc := coalesce(a.founder, false) and not coalesce(a.founder_used, false) and p_months = 12;
+  return jsonb_build_object('members', n, 'plan', t, 'months', p_months, 'amount', plan_price(t, p_months, disc), 'discounted', disc);
+end $$;
+revoke execute on function public.sub_quote(uuid, int) from public, anon;
+grant execute on function public.sub_quote(uuid, int) to authenticated;
+
+-- 10 places d'association fondatrice, jusqu'au 30/04/2027 (retirer l'offre reste possible après)
+create or replace function public.owner_set_founder(p_assoc uuid, p_value boolean) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not exists (select 1 from app_admins where user_id = auth.uid()) then raise exception 'Réservé au propriétaire de VillageLink.'; end if;
+  if p_value is null then raise exception 'Valeur invalide.'; end if;
+  if p_value and current_date > date '2027-04-30' then
+    raise exception 'L’offre fondatrice est terminée depuis le 30 avril 2027.';
+  end if;
+  perform pg_advisory_xact_lock(hashtext('founders'));
+  if p_value and (select count(*) from associations where founder and id <> p_assoc) >= 10 then
+    raise exception 'Les 10 places d’association fondatrice sont prises.';
+  end if;
+  perform set_config('vl.system', 'on', true);
+  update associations set founder = p_value where id = p_assoc;
+  perform set_config('vl.system', '', true);
+end $$;
+
+-- ===== v2.5.3 suite (16/12/2026) : remise fondatrice une seule fois =====
+-- v2.5.3 (vraie app, = v2.9.2 du test) : l'offre fondatrice ne sert qu'une fois, même si deux demandes remisées arrivent en même temps
+-- (relecture de la PR 38). owner_activate refuse une demande remisée si la remise a déjà servi ; le reste est inchangé.
+create or replace function public.owner_activate(p_request bigint, p_until date default null) returns void
+language plpgsql security definer set search_path = public as $$
+declare r subscription_requests; a associations; st date; en date;
+begin
+  if not exists (select 1 from app_admins where user_id = auth.uid()) then raise exception 'Réservé au propriétaire de VillageLink.'; end if;
+  select * into r from subscription_requests where id = p_request for update;
+  if r.id is null or r.status not in ('pending','verifying','confirmed') then raise exception 'Demande introuvable ou déjà traitée.'; end if;
+  if r.expected_amount is not null and r.amount < r.expected_amount then
+    raise exception 'Montant insuffisant : % reçu, % attendu.', fmt_money(r.amount, 'XOF'), fmt_money(r.expected_amount, 'XOF');
+  end if;
+  select * into a from associations where id = r.association_id for update;
+  if coalesce(r.discounted, false) and coalesce(a.founder_used, false) then
+    raise exception 'L’offre fondatrice de cette association a déjà servi : refusez cette demande.';
+  end if;
+  -- Début : le plus tardif entre la fin de l'abonnement actuel, la fin de l'essai et aujourd'hui
+  -- (renouveler avant la fin ne fait rien perdre ; payer après la fin repart d'aujourd'hui).
+  st := greatest(a.paid_until, a.trial_ends, current_date);
+  en := (st + make_interval(months => r.months))::date;
+  perform set_config('vl.system', 'on', true);
+  update associations set plan = r.plan, paid_until = en, founder_used = founder_used or r.discounted where id = r.association_id;
+  update subscription_requests set status = 'activated', decided_at = now(), period_start = st, period_end = en where id = r.id;
+  insert into activity_log(association_id, actor_id, actor_label, message)
+  values (r.association_id, null, 'VillageLink', format('a activé l’abonnement (formule %s) jusqu’au %s. Merci !',
+    plan_label(r.plan), to_char(en, 'DD/MM/YYYY')));
+  perform set_config('vl.system', '', true);
+end $$;

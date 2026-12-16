@@ -173,10 +173,11 @@
   // v2.3.1 : plus de limite. Le prix suit le nombre de membres (même grille que la base : tier_for / plan_price).
   // Grille Starter / Pro / Premium (v2.4.1). Les clés internes restent petite / moyenne / grande ; le serveur (tier_for, plan_price) fait foi.
   const TIERS = [{ k: 'petite', label: 'Starter', max: 30, month: 3000, year: 30000 }, { k: 'moyenne', label: 'Pro', max: 200, month: 7500, year: 75000 }, { k: 'grande', label: 'Premium', max: Infinity, month: 15000, year: 150000 }];
-  // Liens de paiement SasPay de VillageLink : un par formule et par durée (f12 = offre fondatrice, Pro à l'année)
+  // Liens de paiement SasPay de VillageLink : un par formule et par durée (f12 = offre fondatrice, 1re année à moitié prix).
+  // v2.5.3 : l'ancien lien fondateur (Pro à 50 000) est retiré ; sans lien f12 au bon montant, seul le paiement Wave direct est proposé.
   const SASPAY = 'https://link.saspay.me/';
   // Chaque lien a un montant fixé dans SasPay : il n'est proposé que si ce montant est exactement celui calculé par le serveur.
-  const SAS_LINKS = { petite: { 1: ['ridtoocsl0y', 3000], 12: ['jxzsiwxhzry', 30000] }, moyenne: { 1: ['fugx5vfwqoi', 7500], 12: ['wjowhgsrx_u', 75000], f12: ['zscst3mjork', 50000] }, grande: { 1: ['s0x06yuxyem', 15000], 12: ['w7hknplskv8', 150000] } };
+  const SAS_LINKS = { petite: { 1: ['ridtoocsl0y', 3000], 12: ['jxzsiwxhzry', 30000] }, moyenne: { 1: ['fugx5vfwqoi', 7500], 12: ['wjowhgsrx_u', 75000] }, grande: { 1: ['s0x06yuxyem', 15000], 12: ['w7hknplskv8', 150000] } };
   const sasLink = (plan, months, founder, amount) => { const l = SAS_LINKS[plan] || {}; const x = months === 12 && founder && l.f12 ? l.f12 : l[months]; return x && x[1] === Number(amount) ? SASPAY + x[0] : ''; };
   const tierFor = n => TIERS.find(t => n <= t.max) || null;
   const PLANS = { association: { label: 'Pro', max: 200, month: 7500, year: 75000 }, federation: { label: 'Premium', max: Infinity, month: 15000, year: 150000 } };
@@ -1218,7 +1219,7 @@
       return `<section class="pcard${own ? ' own' : ''}"><div class="between"><b class="pname">${t.label}</b>${own ? '<span class="pill p-ok">Votre formule</span>' : ''}</div>
         <span class="muted">${size}</span>
         <div class="pprice"><span class="num">${money(y, 'XOF')}</span><span class="muted"> / an</span></div>
-        ${own && q12.discounted ? `<span class="pill p-ok" style="align-self:flex-start">Offre fondatrice : prix bloqué à vie</span><span class="muted" style="font-size:14px">Au lieu de ${money(t.year, 'XOF')} par an</span>` : ''}
+        ${own && q12.discounted ? `<span class="pill p-ok" style="align-self:flex-start">Offre fondatrice : −50 % la 1re année</span><span class="muted" style="font-size:14px">1re année au lieu de ${money(t.year, 'XOF')}. Ensuite ${money(t.year, 'XOF')} par an.</span>` : ''}
         <span class="muted">ou ${money(mo, 'XOF')} par mois · 2 mois offerts à l’année</span>
         ${own ? '' : why}
         <div class="row2"><button type="button" class="btn ${own ? 'primary' : 'ghost'}" data-act="sub-pick" data-m="12"${dis}>Payer 1 an</button><button type="button" class="btn ghost" data-act="sub-pick" data-m="1"${dis}>Payer 1 mois</button></div></section>`;
@@ -1235,7 +1236,7 @@
         <div class="radios" role="radiogroup" aria-label="Durée" hidden><label><input type="radio" name="months" value="12" data-amt="${q12 ? q12.amount : 0}" data-sas="${q12 ? esc(sasLink(q12.plan, 12, q12.discounted, q12.amount)) : ''}" checked>1 an${q12 && q12.discounted ? ' (tarif fondatrice)' : ''}</label><label><input type="radio" name="months" value="1" data-amt="${q1 ? q1.amount : 0}" data-sas="${q1 ? esc(sasLink(q1.plan, 1, false, q1.amount)) : ''}">1 mois</label></div>
         <section class="card stack"><div class="between"><span class="muted" id="sub-dur">Montant à payer</span><b class="num" id="sub-amt" style="font-size:22px"></b></div>
           <a class="btn primary block" id="sub-sas" target="_blank" rel="noopener" href="#">Payer avec SasPay</a>
-          <p class="help" style="margin:0">La page SasPay s’ouvre avec le bon montant : Wave, Orange Money ou carte. Écrivez le nom de votre association dans la case prévue, puis revenez ici.</p>
+          <p class="help" id="sub-sas-help" style="margin:0">La page SasPay s’ouvre avec le bon montant : Wave, Orange Money ou carte. Écrivez le nom de votre association dans la case prévue, puis revenez ici.</p>
           <a class="link" id="sub-wave" target="_blank" rel="noopener" href="#" style="font-size:15px">Payer plutôt directement avec Wave</a></section>
         <div class="field"><label for="sub-r">Référence du paiement (sur le reçu SasPay ou le SMS Wave)</label><input id="sub-r" name="reference" maxlength="60" autocapitalize="characters"></div>
         <p class="err" hidden></p><button class="btn primary block" type="submit">J’ai payé</button>
@@ -1248,7 +1249,9 @@
     const upd = () => {
       const ch = f.querySelector('input[name=months]:checked') || { dataset: {} }, amt = Number(ch.dataset.amt || 0), sas = $('#sub-sas');
       if (ch.dataset.sas) { sas.href = ch.dataset.sas; sas.hidden = false; sas.textContent = 'Payer ' + money(amt, 'XOF') + ' avec SasPay'; } else sas.hidden = true;
-      const mo = (f.querySelector('input[name=months]:checked') || {}).value; $('#sub-dur').textContent = 'Montant à payer · ' + (mo === '1' ? '1 mois' : '1 an'); $('#sub-amt').textContent = money(amt, 'XOF'); $('#sub-wave').href = VL_WAVE + '?amount=' + amt; $('#sub-wave').textContent = 'Payer plutôt directement avec Wave (' + money(amt, 'XOF') + ')';
+      // Sans lien SasPay au bon montant (ex. offre fondatrice), Wave devient le bouton principal.
+      const wv = $('#sub-wave'), help = $('#sub-sas-help'); if (help) help.hidden = !ch.dataset.sas; wv.className = ch.dataset.sas ? 'link' : 'btn primary block'; wv.style.fontSize = ch.dataset.sas ? '15px' : '';
+      const mo = (f.querySelector('input[name=months]:checked') || {}).value; $('#sub-dur').textContent = 'Montant à payer · ' + (mo === '1' ? '1 mois' : '1 an'); $('#sub-amt').textContent = money(amt, 'XOF'); $('#sub-wave').href = VL_WAVE + '?amount=' + amt; $('#sub-wave').textContent = ch.dataset.sas ? 'Payer plutôt directement avec Wave (' + money(amt, 'XOF') + ')' : 'Payer ' + money(amt, 'XOF') + ' avec Wave';
     };
     f.addEventListener('change', upd); upd();
   };
@@ -2796,7 +2799,7 @@ Abstention</textarea><p class="help">Entre 2 et 10 choix.</p></div>
       else if (act === 'own-rej') { const f = document.getElementById('orj-' + b.dataset.id); if (f) f.hidden = false; }
       else if (act === 'own-block') { const f = document.getElementById('obk-' + b.dataset.id); if (f) f.hidden = false; }
       else if (act === 'own-founder' && b.dataset.v === '0' && !b.dataset.sure) { b.dataset.sure = '1'; b.textContent = 'Toucher encore pour retirer l’offre fondatrice'; }
-      else if (act === 'own-founder') { must(await sb.rpc('owner_set_founder', { p_assoc: b.dataset.id, p_value: b.dataset.v === '1' })); toast(b.dataset.v === '1' ? 'Association fondatrice : Pro à 50 000 FCFA par an, à vie' : 'Offre fondatrice retirée'); renderAdmin(); }
+      else if (act === 'own-founder') { must(await sb.rpc('owner_set_founder', { p_assoc: b.dataset.id, p_value: b.dataset.v === '1' })); toast(b.dataset.v === '1' ? 'Association fondatrice : −50 % sur sa 1re année payée à l’année' : 'Offre fondatrice retirée'); renderAdmin(); }
       else if (act === 'own-unblock') { must(await sb.rpc('owner_unblock', { p_assoc: b.dataset.id })); toast('Association débloquée'); renderAdmin(); }
       else if (act === 'sub-pick') {
         const f = $('#sub-form'); if (!f) return;
