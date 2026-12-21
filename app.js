@@ -21,7 +21,7 @@
     auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
   });
 
-  const S = { session: null, user: null, ctx: null, authMode: 'login', authMsg: '', adminTab: 'ov' };
+  const S = { session: null, user: null, ctx: null, authMode: 'login', authMsg: '', adminTab: 'ov', phone: { step: 'num', cc: '+221', num: '', full: '', sentAt: 0 } };
 
   /* ------------------------------------------------------------------
      Outils
@@ -86,6 +86,11 @@
     if (/Email not confirmed/i.test(m)) return 'Confirmez d’abord votre email avec le lien reçu, puis connectez-vous.';
     if (/Password should be at least/i.test(m)) return 'Le mot de passe doit faire au moins 8 caractères.';
     if (/Failed to fetch|NetworkError|Load failed/i.test(m)) return 'Pas de connexion internet. Réessayez dans un instant.';
+    if (/phone.*(provider|disabled|not enabled)|Unsupported phone|sms_send_failed.*provider|signups? (are|is) disabled for phone/i.test(m)) return 'La connexion par numéro n’est pas encore ouverte. Utilisez votre email ou Google pour l’instant.';
+    if (/Token has expired or is invalid|otp_expired|invalid.*otp/i.test(m)) return 'Code incorrect ou expiré. Vérifiez les 6 chiffres ou demandez un nouveau code.';
+    if (/Invalid phone|phone number.*invalid|invalid.*phone/i.test(m)) return 'Ce numéro n’est pas valide. Vérifiez l’indicatif et le numéro.';
+    if (/only request this after|security purposes/i.test(m)) return 'Patientez une minute avant de demander un nouveau code.';
+    if (/Error sending (sms|confirmation)|Error running hook|sms_send_failed/i.test(m)) return 'Le code n’a pas pu être envoyé sur WhatsApp. Réessayez dans un instant, ou utilisez votre email.';
     if (/rate limit|too many/i.test(m)) return 'Trop de tentatives. Patientez quelques minutes.';
     if (/duplicate key/i.test(m)) return 'Cet élément existe déjà.';
     return m;
@@ -174,7 +179,7 @@
   // Grille Starter / Pro / Premium (v2.4.1). Les clés internes restent petite / moyenne / grande ; le serveur (tier_for, plan_price) fait foi.
   const TIERS = [{ k: 'petite', label: 'Starter', max: 30, month: 3000, year: 30000 }, { k: 'moyenne', label: 'Pro', max: 200, month: 7500, year: 75000 }, { k: 'grande', label: 'Premium', max: Infinity, month: 15000, year: 150000 }];
   // Liens de paiement SasPay de VillageLink : un par formule et par durée (f12 = offre fondatrice, 1re année à moitié prix).
-  // v2.5.3 : l'ancien lien fondateur (Pro à 50 000) est retiré ; sans lien f12 au bon montant, seul le paiement Wave direct est proposé.
+  // v2.9.1 : l'ancien lien fondateur (Pro à 50 000) est retiré ; sans lien f12 au bon montant, seul le paiement Wave direct est proposé.
   const SASPAY = 'https://link.saspay.me/';
   // Chaque lien a un montant fixé dans SasPay : il n'est proposé que si ce montant est exactement celui calculé par le serveur.
   const SAS_LINKS = { petite: { 1: ['ridtoocsl0y', 3000], 12: ['jxzsiwxhzry', 30000] }, moyenne: { 1: ['fugx5vfwqoi', 7500], 12: ['wjowhgsrx_u', 75000] }, grande: { 1: ['s0x06yuxyem', 15000], 12: ['w7hknplskv8', 150000] } };
@@ -384,7 +389,7 @@
         }
         return go('#/bienvenue');
       }
-      if (!S.session) { if (!document.querySelector('form[data-form=auth]')) renderAuth(); return; }
+      if (!S.session) { if (!document.querySelector('form[data-form=auth],form[data-form=phone],form[data-form=phonecode]')) renderAuth(); return; }
       if (parts[0] === 'mot-de-passe') return renderNewPassword();
       if (parts[0] === 'bienvenue') return await renderWelcome();
       if (parts[0] === 'admin') return await renderAdmin();
@@ -397,7 +402,22 @@
     }
   }
 
+  // v2.9.0 : un simple membre ajouté par le bureau avec son numéro entre directement dans
+  // l'association quand il se connecte avec ce numéro (code WhatsApp). La base décide (claim_by_phone).
+  let phoneClaimedFor = '';
+  async function claimPhone() {
+    const u = S.user;
+    if (!u || !u.phone || !u.phone_confirmed_at || phoneClaimedFor === u.id) return;
+    phoneClaimedFor = u.id;
+    try {
+      const r = await sb.rpc('claim_by_phone');
+      if (r.error) { phoneClaimedFor = ''; return; }   // on réessaiera au prochain écran
+      if (r.data > 0) toast(r.data > 1 ? `Vous êtes connecté à ${r.data} associations` : 'Vous êtes connecté à votre association');
+    } catch (e) { /* hors ligne : on réessaiera à la prochaine connexion */ phoneClaimedFor = ''; }
+  }
+
   async function goHome() {
+    await claimPhone();
     if (store.get('vl:join')) return go('#/bienvenue');
     const last = store.get('vl:last');
     let rows;
@@ -430,13 +450,52 @@
   /* ------------------------------------------------------------------
      Connexion
   ------------------------------------------------------------------ */
+  // Connexion par numéro (v2.7.0) : code à 6 chiffres envoyé sur WhatsApp par la fonction send-sms (hook « Send SMS » de Supabase).
+  const PHONE_CC = [['+221', 'Sénégal'], ['+224', 'Guinée'], ['+223', 'Mali'], ['+225', 'Côte d’Ivoire'], ['+222', 'Mauritanie'], ['+220', 'Gambie'], ['+245', 'Guinée-Bissau'], ['+33', 'France'], ['+34', 'Espagne'], ['+39', 'Italie'], ['+32', 'Belgique'], ['+49', 'Allemagne'], ['+44', 'Royaume-Uni'], ['+1', 'États-Unis / Canada'], ['', 'Autre pays (tapez +indicatif)']];
+  const phoneOn = () => (window.VILLAGELINK_CONFIG || {}).phone !== false;
+  // Numéro complet au format +XXXXXXXX : un numéro qui commence par + ou 00 garde son indicatif.
+  function phoneFull(cc, num) {
+    const raw = String(num || '').trim();
+    if (/^(\+|00)/.test(raw)) return '+' + digits(raw).replace(/^00/, '');
+    const d = digits(raw).replace(/^0+/, '');
+    return cc ? cc + d : '';
+  }
+  const phoneShow = f => { const d = digits(f); return f ? '+' + d.replace(/^(221|224|223|225|222|220|245)(\d+)$/, '$1 $2').replace(/^(33|34|39|32|49|44|1)(\d+)$/, '$1 $2') : ''; };
+  const accountLabel = () => S.user ? (S.user.email || (S.user.phone ? phoneShow('+' + S.user.phone) : '')) : '';
+  function renderPhoneAuth() {
+    const P = S.phone;
+    root.innerHTML = `<div class="auth">
+      <div class="brand"><img class="logo brand-ic" src="icon.svg" alt="" width="44" height="44"><b>VillageLink</b></div>
+      <p class="lead">Connexion avec votre numéro de téléphone.</p>
+      ${S.authMsg ? `<p class="note">${esc(S.authMsg)}</p>` : ''}
+      ${P.step === 'code' ? `<form class="card stack" data-form="phonecode" novalidate>
+        <p style="margin:0">Nous avons envoyé un code à 6 chiffres sur <b>WhatsApp</b> au <b class="num">${esc(phoneShow(P.full))}</b>.</p>
+        <div class="field"><label for="ph-code">Code reçu</label><input id="ph-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]*" required></div>
+        <p class="err" hidden></p>
+        <button class="btn primary block" type="submit">Me connecter</button>
+        <div class="row" style="flex-wrap:wrap;justify-content:space-between"><button class="link" type="button" data-act="phone-resend">Renvoyer le code</button><button class="link" type="button" data-act="phone-back">Changer de numéro</button></div>
+        <p class="help">Le code reste valable quelques minutes. Ne le donnez à personne, même pas au bureau.</p>
+      </form>` : `<form class="card stack" data-form="phone" novalidate>
+        <div class="field"><label for="ph-cc">Pays</label><select id="ph-cc" name="cc">${PHONE_CC.map(([c, n]) => `<option value="${esc(c)}"${c === P.cc ? ' selected' : ''}>${esc(n)}${c ? ' (' + esc(c) + ')' : ''}</option>`).join('')}</select></div>
+        <div class="field"><label for="ph-num">Votre numéro WhatsApp</label><input id="ph-num" name="num" type="tel" inputmode="tel" autocomplete="tel-national" placeholder="77 000 00 00" value="${esc(P.num)}" required><p class="help">Le numéro sur lequel vous utilisez WhatsApp. Un compte est créé automatiquement la première fois.</p></div>
+        <p class="err" hidden></p>
+        <button class="btn wa block" type="submit">${I.wa} Recevoir le code sur WhatsApp</button>
+      </form>`}
+      <button class="link" type="button" data-act="auth-mode" data-mode="login">Utiliser mon email ou Google</button>
+      <p class="help">En continuant, vous acceptez les <a class="link" href="conditions.html">conditions d’utilisation</a> et la <a class="link" href="confidentialite.html">politique de confidentialité</a>.</p>
+    </div>`;
+    const first = root.querySelector(P.step === 'code' ? '#ph-code' : '#ph-num'); if (first) first.focus();
+  }
+
   function renderAuth() {
     const m = S.authMode;
+    if (m === 'phone') return renderPhoneAuth();
     root.innerHTML = `<div class="auth">
       <div class="brand"><img class="logo brand-ic" src="icon.svg" alt="" width="44" height="44"><b>VillageLink</b></div>
       <p class="lead">L’argent de l’association, visible par tous les membres.</p>
       ${m !== 'reset' ? `<div class="seg" role="group"><button data-act="auth-mode" data-mode="login" aria-pressed="${m === 'login'}">Se connecter</button><button data-act="auth-mode" data-mode="signup" aria-pressed="${m === 'signup'}">Créer un compte</button></div>` : ''}
       ${S.authMsg ? `<p class="note">${esc(S.authMsg)}</p>` : ''}
+      ${m !== 'reset' && phoneOn() ? `<button class="btn wa block" type="button" data-act="auth-mode" data-mode="phone">${I.wa} Continuer avec mon numéro</button>` : ''}
       ${m !== 'reset' && (window.VILLAGELINK_CONFIG || {}).google !== false ? `<button class="btn ghost block google-btn" type="button" data-act="google"><svg width="20" height="20" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg> Continuer avec Google</button><div class="or"><span>ou avec votre email</span></div>` : ''}
       <form class="card stack" data-form="auth" novalidate>
         <div class="field"><label for="au-email">Email</label><input id="au-email" name="email" type="email" autocomplete="email" inputmode="email" required></div>
@@ -455,17 +514,83 @@
     root.innerHTML = `<div class="auth"><div class="brand"><img class="logo brand-ic" src="icon.svg" alt="" width="44" height="44"><b>VillageLink</b></div>
       <form class="card stack" data-form="newpw" novalidate><h2>Nouveau mot de passe</h2>
       <div class="field"><label for="np-pw">Mot de passe</label><input id="np-pw" name="password" type="password" autocomplete="new-password" minlength="8" required></div>
+      <div class="field" id="np-mfa" hidden><label for="np-code">Code à 6 chiffres affiché dans l'appli de codes</label><input id="np-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" style="letter-spacing:6px;text-align:center"></div>
       <p class="err" hidden></p><button class="btn primary block" type="submit">Enregistrer</button></form></div>`;
+    // Compte protégé par le code à 6 chiffres (v2.5.1) : Supabase refuse un nouveau mot de passe
+    // tant que la session n'est pas au niveau aal2, on demande donc le code sur le même écran.
+    sb.auth.mfa.getAuthenticatorAssuranceLevel().then(lv => {
+      const d = lv && lv.data, box = document.getElementById('np-mfa');
+      if (box && d && d.nextLevel === 'aal2' && d.currentLevel !== 'aal2') box.hidden = false;
+    }).catch(() => { /* ignoré */ });
   }
 
   /* ------------------------------------------------------------------
      Accueil sans association : créer ou rejoindre
   ------------------------------------------------------------------ */
   // Tableau de bord du propriétaire : totaux globaux, aucune donnée personnelle.
+  // Code à 6 chiffres (MFA TOTP de Supabase) avant le tableau du propriétaire : la base refuse
+  // les fonctions owner_* tant que la session n'est pas au niveau aal2 (v2.5.1, owner_mfa_ok).
+  const adminDenied = () => { root.innerHTML = `<div class="auth"><section class="card stack"><h2>Accès réservé</h2><p class="muted" style="margin:0">Ce tableau de bord est réservé au propriétaire de VillageLink.</p><a class="btn primary" href="#/bienvenue">Mes associations</a></section></div>`; };
+  async function ownerMfaGate() {
+    const lv = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
+    if (!lv.error && lv.data && lv.data.currentLevel === 'aal2') return true;
+    const own = await sb.rpc('am_owner');
+    if (own.error || !own.data) { adminDenied(); return false; }
+    const fl = await sb.auth.mfa.listFactors();
+    if (fl.error) { adminDenied(); return false; }
+    const done = (fl.data.totp || []).find(f => f.status === 'verified');
+    let factorId = done && done.id, setup = '';
+    if (!done) {
+      // La clé reste la même si l'on quitte la page pour l'appli de codes puis qu'on revient :
+      // on garde l'inscription en cours (vl:mfa) tant que Supabase la connaît encore.
+      let keep = null;
+      try { keep = JSON.parse(sessionStorage.getItem('vl:mfa') || 'null'); } catch (e) { keep = null; }
+      const pending = (fl.data.all || []).filter(f => f.status !== 'verified');
+      let t;
+      if (keep && keep.id && pending.some(f => f.id === keep.id)) {
+        factorId = keep.id; t = keep.totp || {};
+      } else {
+        for (const f of pending) await sb.auth.mfa.unenroll({ factorId: f.id });
+        const en = await sb.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'VillageLink propriétaire' });
+        if (en.error) { root.innerHTML = `<div class="auth"><section class="card stack"><h2>Code de sécurité</h2><p class="muted" style="margin:0">Impossible de préparer le code : ${esc(en.error.message)}</p><a class="btn" href="#/bienvenue">Retour</a></section></div>`; return false; }
+        factorId = en.data.id; t = en.data.totp || {};
+        try { sessionStorage.setItem('vl:mfa', JSON.stringify({ id: factorId, totp: { secret: t.secret, uri: t.uri, qr_code: t.qr_code } })); } catch (e) { /* ignoré */ }
+      }
+      const qrRaw = String(t.qr_code || ''), qrSvg = qrRaw.replace(/^data:image\/svg\+xml;utf-?8,/, '');
+      const qrSrc = qrSvg.startsWith('<') ? 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(qrSvg) : qrRaw;
+      setup = `<p style="margin:0">Pour protéger ce tableau, installez une appli de codes (Google Authenticator ou Microsoft Authenticator), puis ajoutez VillageLink :</p>
+        <a class="btn" href="${esc(t.uri || '')}">Ouvrir dans l'appli de codes</a>
+        <p class="muted" style="margin:0;font-size:14px">Ou, dans l'appli, choisissez « Saisir une clé » et copiez cette clé :</p>
+        <code class="num" style="word-break:break-all;font-size:16px;padding:10px;border:1px solid var(--line);border-radius:10px">${esc(t.secret || '')}</code>
+        ${qrSrc ? `<p class="muted" style="margin:0;font-size:14px">Depuis un autre appareil, vous pouvez aussi scanner ce code :</p><img alt="Code QR à scanner" src="${esc(qrSrc)}" width="180" height="180" style="background:#fff;border-radius:8px;padding:6px">` : ''}`;
+    }
+    root.innerHTML = `<div class="auth"><form class="card stack" id="mfaForm"><h2>Code de sécurité</h2>${setup}
+      <label for="mfaCode">Code à 6 chiffres affiché dans l'appli</label>
+      <input id="mfaCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required style="font-size:24px;letter-spacing:6px;text-align:center">
+      <p class="muted" style="margin:0;font-size:14px">Le code change toutes les 30 secondes : tapez celui affiché en ce moment.</p>
+      <p class="muted" id="mfaMsg" style="margin:0" role="status"></p>
+      <button class="btn primary" type="submit">Valider</button>
+      <a class="btn" href="#/bienvenue">Annuler</a></form></div>`;
+    const form = document.getElementById('mfaForm');
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      const code = document.getElementById('mfaCode').value.replace(/\D/g, ''), msg = document.getElementById('mfaMsg');
+      if (code.length !== 6) { msg.textContent = 'Entrez les 6 chiffres.'; return; }
+      msg.textContent = 'Vérification…';
+      const v = await sb.auth.mfa.challengeAndVerify({ factorId, code });
+      if (v.error) { msg.textContent = 'Code incorrect ou expiré. Réessayez avec le code affiché maintenant.'; return; }
+      try { sessionStorage.removeItem('vl:mfa'); } catch (e) { /* ignoré */ }
+      renderAdmin();
+    });
+    document.getElementById('mfaCode').focus();
+    return false;
+  }
+
   async function renderAdmin() {
     root.innerHTML = '<div class="loading">Chargement du tableau de bord…</div>';
+    if (!(await ownerMfaGate())) return;
     const r = await sb.rpc('owner_stats');
-    if (r.error) { root.innerHTML = `<div class="auth"><section class="card stack"><h2>Accès réservé</h2><p class="muted" style="margin:0">Ce tableau de bord est réservé au propriétaire de VillageLink.</p><a class="btn primary" href="#/bienvenue">Mes associations</a></section></div>`; return; }
+    if (r.error) { adminDenied(); return; }
     const d = r.data, N = n => num(n), pc = (a, b) => (b ? Math.round(a / b * 100) : 0);
     const [subs, ins] = await Promise.all([
       sb.rpc('owner_subscriptions').then(x => x.error ? null : x.data, () => null),
@@ -585,12 +710,13 @@
 
   const delAcctBox = () => `<details class="card more" id="del-acct"><summary>Supprimer mon compte</summary>
       <form class="stack" data-form="delacct" novalidate style="margin-top:10px">
-        <p class="muted" style="margin:0;font-size:14px">Votre compte de connexion (${esc(S.user.email || '')}) sera supprimé définitivement, avec vos rappels sur ce téléphone. Votre fiche de membre et les opérations déjà enregistrées restent dans l’historique de l’association, pour la transparence des comptes ; le bureau peut retirer votre fiche.</p>
+        <p class="muted" style="margin:0;font-size:14px">Votre compte de connexion (${esc(accountLabel())}) sera supprimé définitivement, avec vos rappels sur ce téléphone. Votre fiche de membre et les opérations déjà enregistrées restent dans l’historique de l’association, pour la transparence des comptes ; le bureau peut retirer votre fiche.</p>
         <div class="field"><label for="da-c">Tapez SUPPRIMER pour confirmer</label><input id="da-c" name="confirm" autocomplete="off" autocapitalize="characters" spellcheck="false"></div>
         <p class="err" hidden></p><button class="btn danger block" type="submit">Supprimer définitivement mon compte</button>
         <p class="help">Vous pouvez aussi écrire à contact@villagelinkafrica.com.</p></form></details>`;
 
   async function renderWelcome() {
+    await claimPhone();
     const list = must(await sb.rpc('my_memberships')).filter(a => a.active || a.pending);
     const joinCode = store.get('vl:join') || ''; if (joinCode) store.set('vl:join', '');   // utilisé une seule fois
     const owner = await sb.rpc('am_owner').then(r => !r.error && r.data === true, () => false);
@@ -606,12 +732,12 @@
         ${joinCode ? '<p class="note" style="margin:0">Votre code d’invitation est déjà rempli. Ajoutez votre nom et votre téléphone, puis appuyez sur « Rejoindre ».</p>' : ''}
         <div class="field"><label for="jn-code">Code d’invitation</label><input id="jn-code" name="code" autocapitalize="characters" placeholder="Ex. 7K2P9QXA" value="${esc(joinCode)}" required></div>
         <div class="field"><label for="jn-name">Votre nom complet</label><input id="jn-name" name="full_name" autocomplete="name" required></div>
-        <div class="field"><label for="jn-phone">Votre téléphone</label><input id="jn-phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="+221 77 000 00 00"><p class="help">Si le trésorier vous a déjà inscrit avec ce numéro, votre historique de cotisations vous suit. Le bureau valide chaque demande.</p></div>
+        <div class="field"><label for="jn-phone">Votre téléphone</label><input id="jn-phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="+221 77 000 00 00" value="${esc(S.user && S.user.phone ? '+' + S.user.phone : '')}"><p class="help">Si le trésorier vous a déjà inscrit avec ce numéro, votre historique de cotisations vous suit. Le bureau valide chaque demande.</p></div>
         <p class="err" hidden></p><button class="btn primary block" type="submit">Rejoindre</button></form>
       <form class="card stack" data-form="create" novalidate><h2>Créer une association</h2><p class="help">Vous en deviendrez le président. Vous pourrez ensuite nommer le trésorier et le reste du bureau.</p>
         <div class="field"><label for="cr-name">Nom de l’association</label><input id="cr-name" name="name" placeholder="Ex. Ressortissants de Kansaghel au Sénégal" required></div>
         <div class="field"><label for="cr-you">Votre nom complet</label><input id="cr-you" name="full_name" autocomplete="name" required></div>
-        <div class="field"><label for="cr-phone">Votre téléphone</label><input id="cr-phone" name="phone" type="tel" inputmode="tel" autocomplete="tel"></div>
+        <div class="field"><label for="cr-phone">Votre téléphone</label><input id="cr-phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" value="${esc(S.user && S.user.phone ? '+' + S.user.phone : '')}"></div>
         <span class="eyebrow">Village d’origine</span>
         <div class="row2"><div class="field"><label for="cr-village">Village ou ville</label><input id="cr-village" name="village" required></div><div class="field"><label for="cr-ocountry">Pays</label><input id="cr-ocountry" name="origin_country" placeholder="Ex. Guinée"></div></div>
         <div class="row2"><div class="field"><label for="cr-region">Région</label><input id="cr-region" name="region"></div><div class="field"><label for="cr-pref">Préfecture</label><input id="cr-pref" name="prefecture"></div></div>
@@ -887,7 +1013,7 @@
     const pollCard = toVote.length && S.ctx.me.user_id ? `<a class="card poll-next" href="${B()}/vote/${toVote[0].id}"><span class="ico">${I.vote}</span><span class="body"><span class="eyebrow">Vote en cours${toVote.length > 1 ? ' · ' + toVote.length + ' votes' : ''}</span><b>${esc(toVote[0].question)}</b><span class="muted">Donnez votre avis</span></span><span class="chev">${I.chev}</span></a>` : '';
     const meetCard = nextMeet.length ? `<a class="card meet-next" href="${B()}/r/${nextMeet[0].id}">${dateBox(nextMeet[0].starts_at)}<span class="body"><span class="eyebrow">Prochaine réunion</span><b>${esc(nextMeet[0].title)}</b><span class="muted">${esc(hm(nextMeet[0].starts_at))}${nextMeet[0].place ? ' · ' + esc(nextMeet[0].place) : ''}</span></span><span class="chev">${I.chev}</span></a>` : '';
     const colCards = openCols.map(c => colCard(c, colTot.get(c.id), true)).join('');
-    // Audit S9 + v2.5.2 : quand un numéro Wave / Orange / Free, le nom du titulaire ou le lien Wave change
+    // Audit S9 + v2.8.0 : quand un numéro Wave / Orange / Free, le nom du titulaire ou le lien Wave change
     // vraiment (changed_at, posé par la base), tout le bureau le voit jusqu'à confirmation, et chaque
     // membre voit un bandeau pendant 7 jours (confirmation gardée par téléphone : vl:paynum:<asso>).
     const pn = S.ctx.payNums, pnKey = 'vl:paynum:' + a.id;
@@ -1069,7 +1195,7 @@
     return `${subHead(isNew ? 'Ajouter un membre' : 'Modifier la fiche', isNew ? B() + '/membres' : B() + '/m/' + m.id)}
       <form class="stack" data-form="member" data-id="${m ? m.id : ''}" novalidate>
         <div class="field"><label for="mb-name">Nom complet</label><input id="mb-name" name="full_name" value="${esc(m && m.full_name)}" autocomplete="off" required></div>
-        <div class="field"><label for="mb-phone">Téléphone</label><input id="mb-phone" name="phone" type="tel" inputmode="tel" value="${esc(m && m.phone)}" placeholder="+221 77 000 00 00"><p class="help">Avec l’indicatif (+221, +224, +33…) pour pouvoir relancer directement sur WhatsApp.</p></div>
+        <div class="field"><label for="mb-phone">Téléphone</label><input id="mb-phone" name="phone" type="tel" inputmode="tel" value="${esc(m && m.phone)}" placeholder="+221 77 000 00 00"><p class="help">Avec l’indicatif (+221, +224, +33…) pour pouvoir relancer directement sur WhatsApp. S’il se connecte à VillageLink avec ce numéro, il entre directement dans l’association.</p></div>
         <div class="row2"><div class="field"><label for="mb-city">Ville de résidence</label><input id="mb-city" name="city" value="${esc(m && m.city)}"></div><div class="field"><label for="mb-country">Pays</label><input id="mb-country" name="country" value="${esc(m ? m.country : S.ctx.assoc.residence_country)}"></div></div>
         ${(S.ctx.cats || []).length ? `<div class="field"><label for="mb-cat">Catégorie</label><select id="mb-cat" name="category_id"><option value="">Cotisation générale (${money(S.ctx.assoc.fee_amount)})</option>${S.ctx.cats.map(c => opt(c.id, c.name + ' (' + (Number(c.fee_amount) ? money(c.fee_amount) : 'dispensé') + ')', m ? m.category_id : '')).join('')}</select></div>` : ''}
         ${(S.ctx.sections || []).length ? `<div class="field"><label for="mb-sec">Section</label><select id="mb-sec" name="section_id"><option value="">Aucune section</option>${S.ctx.sections.map(x => opt(x.id, x.name, m ? m.section_id : '')).join('')}</select></div>` : ''}
@@ -1294,7 +1420,7 @@
     const defSel = new Set(opts.filter(p => d.owed.includes(p)).length ? opts.filter(p => d.owed.includes(p)) : opts.slice(0, 1));
     const ST = { pending: ['p-late', 'En attente du trésorier'], confirmed: ['p-ok', 'Confirmé'], rejected: ['p-red', 'Refusé'], cancelled: ['p-blue', 'Annulé'] };
     const hist = mine.length ? `<section class="stack"><h2>Mes paiements déclarés</h2><div class="list">${mine.map(c => `<div class="item" style="align-items:flex-start"><div class="body"><div class="t num" style="white-space:normal">${money(c.amount)} · ${esc(c.method)}</div><div class="s wrap">${esc(pFR(c.period))} · ${dFR(localDay(c.created_at))} à ${hm(c.created_at)}${c.reference ? ' · réf. ' + esc(c.reference) : ''}${c.status === 'rejected' && c.reason ? '<br>Motif : ' + esc(c.reason) : ''}</div>${c.status === 'pending' ? `<button class="btn ghost sm" style="margin-top:8px" data-act="claim-cancel" data-id="${c.id}">Annuler cette déclaration</button>` : ''}${c.status === 'confirmed' && c.transaction_id ? `<a class="link" style="display:inline-block;margin-top:6px" href="${B()}/op/${c.transaction_id}?recu=1">Voir le reçu</a>` : ''}</div><span class="pill ${ST[c.status][0]}">${ST[c.status][1]}</span></div>`).join('')}</div></section>` : '';
-    // v2.5.2 : numéro changé récemment par quelqu'un d'autre -> prudence avant d'envoyer l'argent.
+    // v2.8.0 : numéro changé récemment par quelqu'un d'autre -> prudence avant d'envoyer l'argent.
     const pnNote = pn && pn.changed_at && pn.changed_by !== S.user.id && Date.now() - Date.parse(pn.changed_at) < 7 * 864e5
       ? `<p class="note" role="alert">Le numéro de paiement a changé le ${dFR(pn.changed_at)}${pn.changed_what ? ' (' + esc(pn.changed_what) + ')' : ''}. Avant d’envoyer, vérifiez auprès d’un membre du bureau que c’est bien le numéro de l’association.</p>` : '';
     if (!opts.length) return `${head}<p class="note">${pendP.size ? 'Votre paiement est en attente : le trésorier doit vérifier qu’il a bien reçu l’argent.' : 'Vous êtes à jour. Merci !'}</p>${hist}`;
@@ -2236,7 +2362,7 @@ Abstention</textarea><p class="help">Entre 2 et 10 choix.</p></div>
     if (canManageSub()) items.push(['abonnement', 'Abonnement', st === 'blocked' ? 'Association suspendue par VillageLink' : st === 'active' ? `Formule ${(PLANS[a.plan] || {}).label || ''} jusqu’au ${dFR(a.paid_until)}` : st === 'trial' ? (a.trial_ends ? `Essai gratuit jusqu’au ${dFR(a.trial_ends)}` : 'Essai gratuit') : 'Essai terminé : activer l’abonnement', I.wallet]);
     items.push(['__assoc', 'Mes associations', 'Changer, rejoindre ou créer une association', I.swap]);
     return `<h1>Mon profil</h1>
-      <div class="row"><span class="av lg" aria-hidden="true">${esc(initials(me.full_name))}</span><div style="min-width:0"><h2>${esc(me.full_name)}</h2><div class="muted" style="font-size:15px">${esc(ROLES[me.role])} · ${esc(S.user.email || '')}</div></div></div>
+      <div class="row"><span class="av lg" aria-hidden="true">${esc(initials(me.full_name))}</span><div style="min-width:0"><h2>${esc(me.full_name)}</h2><div class="muted" style="font-size:15px">${esc(ROLES[me.role])} · ${esc(accountLabel())}</div></div></div>
       <div class="list menu">${items.map(([k, t, sx, ic]) => `<a class="item" href="${k === '__assoc' ? '#/bienvenue' : B() + '/' + k}"><span class="ico">${ic}</span><div class="body"><div class="t">${t}</div><div class="s">${sx}</div></div><span class="chev">${I.chev}</span></a>`).join('')}</div>
       <section class="card stack" id="push-card"><h2>Rappels sur ce téléphone</h2><p class="muted" style="margin:0;font-size:15px">Recevez une notification 3 jours avant l’échéance de votre cotisation, le jour même, et en cas de retard.</p><div id="push-state" class="stack"><span class="muted">Vérification…</span></div></section>
       <section class="card stack"><h2>Langue</h2><div class="seg" role="group" aria-label="Langue">${LANGS.map(([k, l]) => `<button data-act="lang" data-lang="${k}" aria-pressed="${langNow() === k}">${l}</button>`).join('')}</div>
@@ -2431,9 +2557,34 @@ Abstention</textarea><p class="help">Entre 2 et 10 choix.</p></div>
       }
       S.authMsg = '';
     },
+    async phone(fd) {
+      const cc = val(fd, 'cc'), num = val(fd, 'num'), full = phoneFull(cc, num), d = digits(full);
+      S.phone.cc = cc; S.phone.num = num;
+      if (!full || d.length < 8 || d.length > 15) fail(cc ? 'Saisissez votre numéro, sans l’indicatif.' : 'Saisissez le numéro complet avec l’indicatif, par exemple +33 6 12 34 56 78.');
+      must(await sb.auth.signInWithOtp({ phone: full }));
+      Object.assign(S.phone, { step: 'code', full, sentAt: Date.now() }); S.authMsg = '';
+      renderPhoneAuth();
+    },
+    async phonecode(fd) {
+      const code = digits(val(fd, 'code'));
+      if (code.length !== 6) fail('Saisissez les 6 chiffres reçus sur WhatsApp.');
+      must(await sb.auth.verifyOtp({ phone: S.phone.full, token: code, type: 'sms' }));
+      Object.assign(S.phone, { step: 'num', full: '', sentAt: 0 }); S.authMode = 'login'; S.authMsg = '';
+    },
     async newpw(fd) {
       const pw = String(fd.get('password') || '');
       if (pw.length < 8) fail('Le mot de passe doit faire au moins 8 caractères.');
+      const lv = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
+      if (lv.data && lv.data.nextLevel === 'aal2' && lv.data.currentLevel !== 'aal2') {
+        const box = document.getElementById('np-mfa'); if (box) box.hidden = false;
+        const code = String(fd.get('code') || '').replace(/\D/g, '');
+        if (code.length !== 6) fail('Entrez le code à 6 chiffres affiché dans votre appli de codes.');
+        const fl = await sb.auth.mfa.listFactors();
+        const f = !fl.error && (fl.data.totp || []).find(x => x.status === 'verified');
+        if (!f) fail('Code de sécurité introuvable. Contactez contact@villagelinkafrica.com.');
+        const v = await sb.auth.mfa.challengeAndVerify({ factorId: f.id, code });
+        if (v.error) fail('Code incorrect ou expiré. Réessayez avec le code affiché maintenant.');
+      }
       must(await sb.auth.updateUser({ password: pw }));
       toast('Mot de passe modifié'); go('#/');
     },
@@ -2818,6 +2969,14 @@ Abstention</textarea><p class="help">Entre 2 et 10 choix.</p></div>
     const act = b.dataset.act;
     try {
       if (act === 'auth-mode') { S.authMode = b.dataset.mode; S.authMsg = ''; renderAuth(); }
+      else if (act === 'phone-back') { S.phone.step = 'num'; S.authMsg = ''; renderPhoneAuth(); }
+      else if (act === 'phone-resend') {
+        const wait = 60 - Math.floor((Date.now() - S.phone.sentAt) / 1000);
+        if (wait > 0) { toast(`Patientez encore ${wait} s avant de redemander un code.`); return; }
+        b.disabled = true;
+        try { must(await sb.auth.signInWithOtp({ phone: S.phone.full })); S.phone.sentAt = Date.now(); toast('Nouveau code envoyé sur WhatsApp'); }
+        finally { if (b.isConnected) b.disabled = false; }
+      }
       else if (act === 'paynum-ok') { store.set('vl:paynum:' + S.ctx.assoc.id, b.dataset.at); toast('Merci, c’est noté'); route(); }
       else if (act === 'google') {
         b.disabled = true;
@@ -3000,6 +3159,7 @@ Abstention</textarea><p class="help">Entre 2 et 10 choix.</p></div>
 
   /* Mode hors ligne : un service worker garde une copie de l'application et des dernières données lues. */
   function clearOfflineData() {
+    try { sessionStorage.removeItem('vl:mfa'); } catch (e) { /* ignoré */ }
     try { localStorage.removeItem('vl:pin'); localStorage.removeItem('vl:pin:try'); localStorage.removeItem('vl:join'); } catch (e) { /* rien */ }
     try { if (navigator.serviceWorker && navigator.serviceWorker.controller) navigator.serviceWorker.controller.postMessage('vl-clear'); } catch (e) { /* rien */ }
     try { if (window.caches) caches.delete('vl-data-v1'); } catch (e) { /* rien */ }
@@ -3082,7 +3242,7 @@ Abstention</textarea><p class="help">Entre 2 et 10 choix.</p></div>
     if (!started) return;
     if (event === 'SIGNED_IN' && !had) route();
     // Ne pas réafficher l'écran de connexion s'il est déjà là : la saisie en cours serait effacée.
-    if (event === 'SIGNED_OUT') { clearOfflineData(); S.ctx = null; if (!document.querySelector('form[data-form=auth]')) renderAuth(); }
+    if (event === 'SIGNED_OUT') { clearOfflineData(); S.ctx = null; if (!document.querySelector('form[data-form=auth],form[data-form=phone],form[data-form=phonecode]')) renderAuth(); }
   });
   (async () => {
     try {
