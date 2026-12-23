@@ -60,6 +60,7 @@ const T = {
   pay_numbers: [{ association_id: AID, holder: 'Association des ressortissants de Kansaghel', wave: '', orange: '620000000', free: '', updated_by: UID2, updated_at: ago(1), wave_link: '', changed_at: ago(1), changed_by: UID2, changed_what: 'Orange Money, nom du titulaire' }],
   activity_log: [{ id: 5, association_id: AID, actor_id: UID2, actor_label: LONG, message: 'a déclaré avoir payé 150 000 GNF par Orange Money pour novembre 2026.', created_at: ago(1) }]
 };
+let DEVIS = false, QUOTED = null;
 const RPC = {
   my_memberships: () => [{ association_id: AID, name: ASSOC.name, village: ASSOC.village, residence_city: ASSOC.residence_city, pending: false, active: true }],
   member_contacts: () => MEMBERS.map(m => ({ id: m.id, phone: m.phone, email: m.email })),
@@ -79,7 +80,9 @@ const RPC = {
     alerts: { no_treasurer: [{ id: AID, name: ASSOC.name, members: 307 }], stuck_expenses: [{ assoc: ASSOC.name, amount: BIG, currency: 'GNF', category: 'Projets', days: 12 }], near_tier: [{ id: AID, name: ASSOC.name, members: 29, tier: 'petite', limit: 30 }], unpaid: [{ id: AID, name: ASSOC.name, status: 'grace', members: 307 }, { id: id(11), name: ASSOC.name, status: 'readonly', members: 3 }] },
     where: { origin: [{ k: 'Guinée', n: 1200 }, { k: 'Non renseigné', n: 34 }], residence: [{ k: 'Sénégal', n: 900 }], city: [{ k: 'Dakar-Pikine-Guédiawaye', n: 800 }], currency: [{ k: 'GNF', n: 1000 }, { k: 'XOF', n: 234 }] },
     health: { db_bytes: 450 * 1048576, db_limit: 500 * 1048576, files_bytes: 12345678, files_limit: 1073741824, files: [{ bucket: 'proofs', bytes: 12000000, n: 345 }, { bucket: 'voice', bytes: 345678, n: 1 }], last_backup: ago(12), backups_30d: 2 } }),
-  sub_quote: (b) => ({ plan: 'moyenne', amount: b && b.p_months === 1 ? 7500 : 37500, months: b && b.p_months || 12, members: 60, discounted: !(b && b.p_months === 1) })
+  // DEVIS : association de plus de 500 membres (v2.10.0), tarif sur devis, sans montant
+  owner_activate_quote: (b) => { QUOTED = b; return null; },
+  sub_quote: (b) => DEVIS ? { plan: 'devis', amount: null, months: b && b.p_months || 12, members: 620, discounted: false } : ({ plan: 'moyenne', amount: b && b.p_months === 1 ? 7500 : 37500, months: b && b.p_months || 12, members: 60, discounted: !(b && b.p_months === 1) })
 };
 
 // Lecture des filtres simples de l'API (col=eq.x, col=in.(a,b), limit) pour servir les fiches.
@@ -131,8 +134,9 @@ const OVERFLOW = () => {
   return out;
 };
 
-const PRES = ['', 'vie', 'caisse', 'membres', 'membres?f=late', `m/${M2}`, 'cotisations', 'cotisations?f=late', 'cotisations?f=claims', 'encaisser', `encaisser?m=${M2}`, 'abonnement', 'payer', 'finances', 'op/1', 'op/1?recu=1', 'op/2', 'sections', 'collectes', `collecte/${CID}`, 'depenses', 'depense/1', 'transparence', 'projets', `p/${PID}`, 'annonces', 'reunions', `r/${RID}`, `r/${RID}/feuille`, 'votes', `vote/${VID}`, 'documents', `rapport?m=${YM}`, 'rapportannuel', 'notifications', 'discussion', 'journal', 'plus', 'parametres', '#/admin'];
+const PRES = ['', 'vie', 'caisse', 'membres', 'membres?f=late', `m/${M2}`, 'cotisations', 'cotisations?f=late', 'cotisations?f=claims', 'encaisser', `encaisser?m=${M2}`, 'abonnement', 'abonnement?devis=1', 'payer', 'finances', 'op/1', 'op/1?recu=1', 'op/2', 'sections', 'collectes', `collecte/${CID}`, 'depenses', 'depense/1', 'transparence', 'projets', `p/${PID}`, 'annonces', 'reunions', `r/${RID}`, `r/${RID}/feuille`, 'votes', `vote/${VID}`, 'documents', `rapport?m=${YM}`, 'rapportannuel', 'notifications', 'discussion', 'journal', 'plus', 'parametres', '#/admin'];
 const MEMB = ['', 'cotisations', 'payer', 'finances', 'plus'];
+PRES.splice(1, 0, 'membres?fin=1');   // fin d'abonnement proche avec trop de membres pour la formule (v2.10.1)
 PRES.push('#/rejoindre/AB12CD34');   // lien d'invitation (v2.4.0) : le code est prérempli
 // FIRSTSTEPS=1 : association toute neuve (sans numéro Wave ni Orange Money) pour voir la carte « Premiers pas ».
 if (process.env.FIRSTSTEPS) { T.pay_numbers = []; }
@@ -165,8 +169,11 @@ async function main() {
     page.on('pageerror', e => errors.push(String(e.message || e).slice(0, 160)));
     page.on('console', m => { if (m.type() === 'error' && !/Failed to load resource|ERR_|net::|fonts\.g/i.test(m.text())) errors.push(m.text().slice(0, 160)); });
     for (const s of screens) {
-      errors = [];
+      errors = []; DEVIS = s === 'abonnement?devis=1';
+      const FIN = s === 'membres?fin=1', keepAssoc = Object.assign({}, ASSOC), keepN = MEMBERS.length;
+      if (FIN) { Object.assign(ASSOC, { plan: 'petite', paid_until: ago(-3).slice(0, 10) }); for (let i = 0; i < 40; i++) MEMBERS.push(Object.assign({}, MEMBERS[2], { id: id(500 + i), user_id: null, role: 'membre' })); }
       await page.goto(base + (s.startsWith('#') ? s : `#/a/${AID}/${s}`), { waitUntil: 'domcontentloaded' });
+      if (FIN || page.__fin) { page.__fin = FIN; await page.reload({ waitUntil: 'domcontentloaded' }); }   // l'app garde ses données 15 s
       await page.waitForTimeout(700);
       try { await page.waitForFunction(() => !document.querySelector('.loading'), null, { timeout: 8000 }); } catch (e) { /* vérifié plus bas */ }
       await page.waitForTimeout(250);
@@ -183,8 +190,22 @@ async function main() {
         if (await page.evaluate(() => { const n = document.querySelector('.adm-nav'); return n.scrollWidth > n.clientWidth + 1 || [...n.querySelectorAll('.tl')].some(e => e.scrollWidth > e.clientWidth + 1); })) pb.push('la barre du bas déborde');
         if (await page.locator('.adm-todo').count() !== 1) pb.push('le bandeau « paiements à vérifier » manque');
         if (await page.locator('[data-act=own-act]').count() < 1) pb.push('le bouton « Activer » manque');
+        if (await page.locator('[data-act=own-quote]').count() !== 1) pb.push('le bouton « Activer sur devis » manque');
+        await page.click('[data-act=adm-tab][data-k=money]'); await page.click('[data-act=own-quote]');
+        await page.click('form[data-form=ownquote] button[type=submit]'); await page.waitForTimeout(1200);
+        if (!QUOTED || QUOTED.p_assoc !== AID || !(QUOTED.p_until > TODAY)) pb.push('« Activer sur devis » n’envoie pas la bonne demande');
       }
       const name = (s || 'accueil').replace(/[^\w-]+/g, '_').slice(0, 40);
+      if (FIN) {
+        if (!/L’abonnement se termine le/.test(txt) || await page.locator('.sub-banner a[href$="/abonnement"]').count() !== 1) pb.push('la date de fin proche et le bouton « Renouveler » manquent');
+        for (const k of Object.keys(ASSOC)) delete ASSOC[k]; Object.assign(ASSOC, keepAssoc); MEMBERS.length = keepN;
+      }
+      if (s === 'abonnement' && (await page.locator('.pcard').count() !== 4 || await page.locator('a[href^="mailto:"][href*="Devis"]').count() !== 0)) pb.push('4 formules attendues, sans bouton de devis');
+      if (s === 'abonnement?devis=1') {
+        if (await page.locator('.pcard.own a[href^="mailto:"][href*="Devis"]').count() !== 1) pb.push('le bouton « Demander un devis par email » manque');
+        if (await page.locator('.pcard.own a[href^="https://wa.me/221707380321?text="]').count() !== 1) pb.push('le bouton WhatsApp du devis manque');
+        if (await page.locator('[data-act=sub-pick]:not([disabled]), form[data-form=subreq]').count() !== 0) pb.push('un paiement en ligne reste possible au-delà de 500 membres');
+      }
       if (s.startsWith('#/rejoindre/')) {
         const v = await page.locator('#jn-code').inputValue().catch(() => '');
         if (v !== 'AB12CD34') pb.push(`le code d’invitation n’est pas prérempli (« ${v} »)`);
