@@ -67,7 +67,7 @@ Accueil sans association → Cadre d'une association → Écrans → Formulaires
     `poll_votes`, `documents`, `messages` ;
   - système : `activity_log`, `push_subscriptions`, `subscription_requests`, `app_admins`.
 - **Vues** (toutes en `security_invoker = true`) : `v_balances`, `v_member_paid`,
-  `v_project_totals`, `v_category_totals`, `v_collection_totals`.
+  `v_project_totals`, `v_category_totals`, `v_collection_totals`, `v_section_totals` (totaux par section, année et monnaie d'origine, depuis 2.8.0).
 - **Fonctions** : 90 au 12/11/2026, liste complète dans `supabase/schema.sql`. Les plus utilisées par l'app :
   `create_association`, `join_association`, `review_join`, `regenerate_invite_code`, `my_memberships`,
   `member_contacts`, `reverse_transaction`, `declare_payment`, `confirm_payment_claim`, `hide_message`,
@@ -139,7 +139,7 @@ Rôles : `president`, `vice_president`, `secretaire`, `tresorier`, `projets`, `m
   téléphone d'entrée de gamme avec une connexion lente.
 - Mobile d'abord. Partage par WhatsApp (`waShare`, `waTo`).
 - Montants entiers, format `fr-FR`, devise de l'association (FCFA par défaut ; aussi GNF, EUR,
-  USD, XAF, CAD, GBP).
+  USD, XAF, CAD, GBP, GMD (dalasi) et AOA (kwanza) depuis 2.8.0).
 - Paiements saisis à la main avec leur mode : Espèces, Wave, Orange Money, Free Money,
   MTN Mobile Money, Virement, Autre.
 - Cotisation mensuelle : `fee_amount`, `fee_due_day`, `dues_start`. Le calcul des retards est
